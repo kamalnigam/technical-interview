@@ -11,4 +11,8 @@
 
 ### Individual questions
 
-New questions are indexed here in order, starting with file `postgresql/001-<topic>.md`.
+- [1 — What is MVCC in PostgreSQL?](postgresql/001-mvcc.md)
+- [2 — Explain WAL in PostgreSQL](postgresql/002-wal.md)
+- [3 — What is shared_buffers in PostgreSQL?](postgresql/003-shared-buffers.md)
+
+[Full PostgreSQL question index](postgresql/README.md)
