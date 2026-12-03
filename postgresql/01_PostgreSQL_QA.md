@@ -1,13 +1,61 @@
 # PostgreSQL Expert Q&A (100 Questions)
 
 ## 1. What is MVCC in PostgreSQL?
-**Answer:** Multi-Version Concurrency Control allows concurrent access by maintaining multiple versions of rows. Each transaction sees a snapshot of data. Benefits: readers don't block writers, writers don't block readers.
+**Answer:** MVCC (Multi-Version Concurrency Control) lets concurrent readers choose the row version visible to their snapshot. An update creates a new row version. The snapshot records transaction visibility information and PostgreSQL uses it to decide which version to return. Ordinary readers can read a committed version while a writer is changing that row. Competing updates to the same row wait on a row lock. Updates to independent rows can proceed concurrently.
+
+### Example — two readers and two withdrawals
+
+Suppose account 1 starts with a committed balance of ₹100. Run this statement in a Read Committed transaction and pause before committing:
+
+~~~sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+UPDATE accounts
+SET balance = balance - 80
+WHERE id = 1 AND balance >= 80
+RETURNING balance;
+-- Returns 20 to this transaction.
+~~~
+
+A report that runs its first SELECT at Repeatable Read before the writer commits sees 100. An API SELECT starting at Read Committed after the writer commits sees 20. The report’s next SELECT still sees 100 because it reuses its original snapshot. At Read Committed, each SELECT takes a fresh statement snapshot.
+
+If a second writer runs the same UPDATE at Read Committed before the first writer commits, its snapshot initially finds the 100 version. It waits for the lock. After the first commit, PostgreSQL rechecks the WHERE clause against the updated row. With a balance of 20, the second UPDATE returns zero rows. If the first writer rolls back, the second can proceed against 100. With a pre-existing Repeatable Read snapshot, the conflicting update can instead fail with SQLSTATE 40001.
+
+For a service, the conditional UPDATE makes the withdrawal decision atomic. Write the ledger entry in the same transaction as a successful debit. For a reporting workflow, use a transaction-wide snapshot when several queries must agree. Long-lived snapshots can also keep old row versions from being removed by vacuum.
+
+[PostgreSQL transaction isolation](https://www.postgresql.org/docs/18/transaction-iso.html) · [Row-level locks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS)
 
 ## 2. Explain WAL in PostgreSQL.
-**Answer:** Write-Ahead Log ensures durability by writing changes to log before data files. Used for crash recovery, replication, and PITR. Key config: wal_level, fsync, synchronous_commit.
+**Answer:** Write-Ahead Logging (WAL) lets PostgreSQL recover after a crash. PostgreSQL flushes the WAL describing a changed table or index page before writing that page to durable storage. With durable commit settings, it can acknowledge the commit after its commit record is durable, even if the changed pages are still in memory. Multiple concurrent commits can share a WAL flush.
+
+Suppose a transfer debits one account and credits another. After a successful local durable commit, the primary loses power. If its storage survives, PostgreSQL starts from the checkpoint’s redo position and replays the necessary WAL. Both sides of the transfer become visible after recovery even if only one changed page had reached disk before the crash.
+
+### Architect-level follow-up — Will an acknowledged payment survive failover?
+
+A local WAL flush protects a committed payment across a primary restart when its storage survives. If that storage is lost, an asynchronous standby may be missing the payment. For a requirement to survive the loss of one availability zone without losing acknowledged payments, require durable WAL flush on a synchronous standby in another zone and promote only a standby that contains the required commits. Account for added commit latency and decide how to handle a loss of the required standby. For point-in-time recovery, maintain and test a base backup plus an uninterrupted WAL archive.
+
+Keep fsync enabled for durability. synchronous_commit controls what a commit waits for, and wal_level controls how much information WAL contains. A client can also lose its connection after the database commits but before receiving success. For payments, enforce a unique idempotency key in the same transaction as the ledger entries so a retry can recover the original result.
+
+[WAL overview](https://www.postgresql.org/docs/18/wal-intro.html) · [WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html)
 
 ## 3. What is shared_buffers?
-**Answer:** PostgreSQL's main memory cache for database pages. Typical setting: 25% of RAM. Works with OS page cache. Configured in postgresql.conf.
+**Answer:** shared_buffers is the amount of RAM PostgreSQL reserves for its shared cache of table and index pages. A page is typically 8 KiB. Sessions in the same instance can reuse pages brought into the cache by other sessions.
+
+For a primary-key lookup, PostgreSQL checks the cache for each index or table page it needs. On a miss, it requests the page from the operating system, which may serve it from its own file cache or read it from storage. Two sessions can read the same cached page and see different row versions because their snapshots determine visibility.
+
+~~~sql
+SHOW shared_buffers;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT balance
+FROM accounts
+WHERE id = 1;
+~~~
+
+Run the lookup twice against an existing test table. In the plan, shared hit counts accesses satisfied from PostgreSQL’s cache. shared read counts blocks brought into it and can include reads served by the OS file cache. A small table might already be warm in both runs.
+
+On a dedicated server with 32 GiB available, test around 8 GiB as a starting point. Leave room for the OS cache, concurrent query operations, and maintenance. A change requires a restart. Compare representative workloads using tail latency, memory pressure, and storage I/O. A query can have a perfect hit rate and still be slow if it needs to process many cached pages.
+
+[Resource settings](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-SHARED-BUFFERS) · [EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html)
 
 ## 4. What are tablespaces?
 **Answer:** A tablespace is a named filesystem location where PostgreSQL can store the files for database objects, such as tables and indexes. The path is on the **database server**. Applications query the same table and use the same schema regardless of where PostgreSQL stores the files.
@@ -47,7 +95,29 @@ PostgreSQL can use the index on the fast volume to find the customer's newest pa
 [PostgreSQL tablespaces](https://www.postgresql.org/docs/18/manage-ag-tablespaces.html) · [CREATE TABLESPACE](https://www.postgresql.org/docs/18/sql-createtablespace.html)
 
 ## 5. Explain TOAST.
-**Answer:** The Oversized-Attribute Storage Technique stores large values (>2KB) out-of-line. Strategies: PLAIN, EXTENDED, EXTERNAL, MAIN. Automatic pg_toast tables created.
+**Answer:** TOAST stands for The Oversized-Attribute Storage Technique. PostgreSQL stores rows on fixed-size pages, usually 8 KiB, and one physical row cannot span several pages. When a row gets too wide, PostgreSQL can compress eligible variable-length values such as text, jsonb, and bytea, move them to an internal TOAST table, or do both. When a value moves out of line, the main row holds a small reference and the TOAST table holds the value in chunks. The application still sees one column and queries it normally.
+
+The typical threshold of about 2 KiB applies to the **row**. A particular value can remain in the main row if compression makes it fit. The column’s storage strategy also influences the result. EXTENDED allows compression and out-of-line storage. EXTERNAL allows out-of-line storage without compression. MAIN favors inline storage and allows out-of-line storage as a last resort. PLAIN keeps the value inline without TOAST compression.
+
+### Example — a payment webhook inbox
+
+~~~sql
+CREATE TABLE webhook_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    status text NOT NULL,
+    payload jsonb NOT NULL
+);
+
+-- The status endpoint only needs metadata.
+SELECT id, status FROM webhook_events WHERE id = 1;
+
+-- A replay worker needs the full stored JSON document.
+SELECT payload FROM webhook_events WHERE id = 1;
+~~~
+
+If the payload is stored out of line, the status query can read the main row without fetching the payload chunks. Returning the full payload requires PostgreSQL to fetch the chunks and decompress them if compressed. For a Java endpoint that only needs metadata, I’d inspect the ORM-generated SQL and use an explicit projection. I’d compare buffer activity and endpoint latency before changing compression or moving the payload to a separate table.
+
+[PostgreSQL TOAST storage](https://www.postgresql.org/docs/18/storage-toast.html)
 
 ## 6. VACUUM vs VACUUM FULL?
 **Answer:** VACUUM: reclaims dead tuple space, non-blocking. VACUUM FULL: rewrites table, returns space to OS, requires exclusive lock. Use VACUUM for regular maintenance.
