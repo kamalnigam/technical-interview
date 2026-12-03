@@ -10,7 +10,41 @@
 **Answer:** PostgreSQL's main memory cache for database pages. Typical setting: 25% of RAM. Works with OS page cache. Configured in postgresql.conf.
 
 ## 4. What are tablespaces?
-**Answer:** Storage locations for database objects. Use cases: placing hot data on SSDs, separating I/O, capacity management. Created with CREATE TABLESPACE.
+**Answer:** A tablespace is a named filesystem location where PostgreSQL can store the files for database objects, such as tables and indexes. The path is on the **database server**. Applications query the same table and use the same schema regardless of where PostgreSQL stores the files.
+
+### Example — Put payment data and its lookup index on different volumes
+
+Suppose payment rows need a large-capacity volume, and measurements show that reads of the customer lookup index would benefit from a faster volume. On a self-managed server, first provision the two volumes and create an empty directory on each, owned by the PostgreSQL operating-system account. Run each `CREATE TABLESPACE` as a database superuser outside a transaction block.
+
+```sql
+CREATE TABLESPACE payments_data LOCATION '/mnt/capacity/pg_payments';
+CREATE TABLESPACE payments_fast LOCATION '/mnt/nvme/pg_payments';
+
+CREATE TABLE payments (
+    payment_id bigint PRIMARY KEY,
+    customer_id bigint NOT NULL,
+    paid_at timestamptz NOT NULL,
+    amount_cents bigint NOT NULL
+) TABLESPACE payments_data;
+
+CREATE INDEX payments_customer_recent_idx
+    ON payments (customer_id, paid_at DESC)
+    TABLESPACE payments_fast;
+
+SELECT payment_id, paid_at, amount_cents
+FROM payments
+WHERE customer_id = 42
+ORDER BY paid_at DESC
+LIMIT 20;
+```
+
+PostgreSQL can use the index on the fast volume to find the customer's newest payments. It still fetches the selected rows from the table on the capacity volume because this index doesn't contain all the columns the query returns.
+
+### Architect-level follow-up — When is the separation worth it?
+
+“I’d measure where the query spends its time. If it spends most of it fetching table pages, moving only the index may do little. Two directories on the same underlying volume share that volume’s I/O capacity. If separate storage improves latency or gives us needed capacity, I’d make sure our physical backup and restore procedures cover both locations, and that standbys have the required storage. Both tablespaces are part of the same PostgreSQL cluster. Losing either volume can compromise the cluster.”
+
+[PostgreSQL tablespaces](https://www.postgresql.org/docs/18/manage-ag-tablespaces.html) · [CREATE TABLESPACE](https://www.postgresql.org/docs/18/sql-createtablespace.html)
 
 ## 5. Explain TOAST.
 **Answer:** The Oversized-Attribute Storage Technique stores large values (>2KB) out-of-line. Strategies: PLAIN, EXTENDED, EXTERNAL, MAIN. Automatic pg_toast tables created.
