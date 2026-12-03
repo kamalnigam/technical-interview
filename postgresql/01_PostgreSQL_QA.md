@@ -151,7 +151,33 @@ Measure again after each operation. Run the VACUUM commands outside an explicit 
 [PostgreSQL VACUUM command](https://www.postgresql.org/docs/18/sql-vacuum.html) · [Recovering disk space](https://www.postgresql.org/docs/18/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY)
 
 ## 7. What is transaction ID wraparound?
-**Answer:** 32-bit XIDs wrap after 2B transactions. PostgreSQL freezes old tuples to prevent data loss. Monitor with age(datfrozenxid). Autovacuum prevents wraparound.
+**Answer:** PostgreSQL uses 32-bit transaction IDs (XIDs) when evaluating MVCC visibility. The ID counter cycles after roughly 4.3 billion IDs, but PostgreSQL compares normal IDs on a circle: only about 2.1 billion IDs on either side of the current position can be classified as older or newer. An ancient row version with an ordinary, unfrozen creator XID could eventually appear to have been created in the future.
+
+Think of a clock with only 12 hour marks and no date. When the clock reads 1, a nearby 11 is usually interpreted as two hours ago. If the event marked 11 is old enough, the clock face alone cannot tell you how many times the hand has gone around. PostgreSQL avoids this ambiguity by having VACUUM mark sufficiently old, committed versions as **frozen**. PostgreSQL then treats the creating transaction as older than every normal XID. The row stays available and can still be updated or deleted.
+
+### Find where freeze work is falling behind
+
+~~~sql
+-- Cluster-wide view of database freeze ages.
+SELECT datname, age(datfrozenxid) AS xid_age
+FROM pg_database
+ORDER BY xid_age DESC;
+
+-- Run in the affected database to find relations with the oldest horizons.
+SELECT oid::regclass AS relation, age(relfrozenxid) AS xid_age
+FROM pg_class
+WHERE relkind IN ('r', 'm', 't')
+ORDER BY xid_age DESC
+LIMIT 10;
+~~~
+
+Freeze ages are measured in transaction IDs, so a traffic surge can consume the remaining headroom faster. Even a quiet archive table can need freezing because the XID counter advances across the cluster. Anti-wraparound autovacuum can run even when ordinary autovacuum is disabled.
+
+### Architect-level follow-up — What would you do if the age keeps climbing?
+
+“I’d identify the oldest relations and check whether vacuum is running, waiting on a lock, or unable to advance the freeze horizon because an old transaction is still open. I’d use pg_stat_progress_vacuum and pg_stat_activity, and check prepared transactions and replication horizons when relevant. After addressing the cause, I’d make sure a targeted ordinary VACUUM completes and confirm the age drops. A table rewrite is unnecessary for freezing. If maintenance cannot catch up, PostgreSQL can eventually refuse commands that need new XIDs to preserve visibility correctness.”
+
+[PostgreSQL wraparound and freezing](https://www.postgresql.org/docs/18/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND)
 
 ## 8. What is table bloat?
 **Answer:** Wasted space from dead tuples. Detect with pgstattuple or bloat queries. Causes: insufficient VACUUM, long transactions. Fix with VACUUM or pg_repack.
