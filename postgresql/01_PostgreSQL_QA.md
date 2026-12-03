@@ -120,7 +120,35 @@ If the payload is stored out of line, the status query can read the main row wit
 [PostgreSQL TOAST storage](https://www.postgresql.org/docs/18/storage-toast.html)
 
 ## 6. VACUUM vs VACUUM FULL?
-**Answer:** VACUUM: reclaims dead tuple space, non-blocking. VACUUM FULL: rewrites table, returns space to OS, requires exclusive lock. Use VACUUM for regular maintenance.
+**Answer:** Ordinary VACUUM makes space from obsolete row versions reusable by the same table. VACUUM FULL rewrites the table into a compact file, rebuilds its indexes, and releases the old files so the filesystem can reclaim the space.
+
+| | VACUUM | VACUUM FULL |
+|---|---|---|
+| Space | Reuses free space inside the existing table. It can sometimes give empty pages at the end back to the filesystem. | Packs live rows into new files and releases the old files when the rewrite completes. |
+| Concurrent access | Normal reads and writes generally continue. Truncating empty pages at the end can briefly require an exclusive lock. | Takes ACCESS EXCLUSIVE on the table, blocking ordinary reads and writes while held. |
+| Operating cost | Routine maintenance, usually handled by autovacuum. | Requires extra disk space for the rewrite and index rebuild while the old files still exist. |
+
+### Example — A large retention purge
+
+After deleting older records from a busy events table, the file can remain close to its original size. If the table will refill, ordinary vacuum makes the space available for new rows. If the live data will stay much smaller and the operating system needs that capacity for other uses, consider a rewrite during a maintenance window.
+
+~~~sql
+SELECT pg_size_pretty(pg_table_size('events')) AS table_size,
+       pg_size_pretty(pg_total_relation_size('events')) AS total_with_indexes;
+
+VACUUM (VERBOSE) events;
+
+-- Run this separately, only when a rewrite is planned.
+VACUUM (FULL, VERBOSE) events;
+~~~
+
+Measure again after each operation. Run the VACUUM commands outside an explicit transaction block. An older snapshot that can still see deleted versions can prevent ordinary vacuum from reclaiming them yet.
+
+### Architect-level follow-up — Would you run VACUUM FULL on a nearly full primary?
+
+“I’d first confirm the amount of reclaimable space, check whether old snapshots are holding up cleanup, and estimate space for the rewritten table and indexes. I’d account for WAL generation and replica lag and verify we can tolerate blocking access to the table. If disk is already tight, I’d add capacity first in most cases. For a recurring time-based purge, I’d consider date partitioning so we can drop complete expired partitions instead of deleting rows and then rewriting the table.”
+
+[PostgreSQL VACUUM command](https://www.postgresql.org/docs/18/sql-vacuum.html) · [Recovering disk space](https://www.postgresql.org/docs/18/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY)
 
 ## 7. What is transaction ID wraparound?
 **Answer:** 32-bit XIDs wrap after 2B transactions. PostgreSQL freezes old tuples to prevent data loss. Monitor with age(datfrozenxid). Autovacuum prevents wraparound.
