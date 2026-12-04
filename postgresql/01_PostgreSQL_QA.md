@@ -180,7 +180,28 @@ Freeze ages are measured in transaction IDs, so a traffic surge can consume the 
 [PostgreSQL wraparound and freezing](https://www.postgresql.org/docs/18/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND)
 
 ## 8. What is table bloat?
-**Answer:** Wasted space from dead tuples. Detect with pgstattuple or bloat queries. Causes: insufficient VACUUM, long transactions. Fix with VACUUM or pg_repack.
+**Answer:** Table bloat is sustained excess space in a table relative to the data it needs to hold. Under MVCC, an UPDATE creates a new row version. Old versions occupy space until they can be removed. After VACUUM, that space is usually reusable inside the table, and the file often stays the same size. If the workload keeps reusing the space, that can be healthy. If live data stays roughly flat and the table keeps growing or scans keep reading more pages, investigate.
+
+### Example — A webhook inbox with frequent status updates
+
+A webhook inbox holds roughly two million live events. Each event moves from pending to processing to complete. If the table grows from 10 GiB to 30 GiB while live row counts and payload sizes stay roughly steady, check whether vacuum is falling behind and whether the growth is in the main table, TOAST storage, or indexes. Sparse heap pages make a scan read more blocks for the same amount of useful data.
+
+~~~sql
+SELECT pg_size_pretty(pg_relation_size(relid)) AS main_heap_size,
+       pg_size_pretty(pg_table_size(relid)) AS table_with_toast,
+       pg_size_pretty(pg_indexes_size(relid)) AS index_size,
+       n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables
+WHERE relid = 'public.webhook_events'::regclass;
+~~~
+
+The tuple counts are estimates. Trend them alongside sizes, and compare scan buffer usage. If the heap looks suspicious, use pgstattuple_approx on the specific table when the extension is available. It distinguishes dead tuple space from free space, can still scan part or all of the heap, and measures the relation you pass it.
+
+### Architect-level follow-up — Would you compact a 30 GiB table right away?
+
+“I’d establish why it grew and whether users are paying for it in I/O, latency, or storage. If dead versions keep accumulating, I’d check vacuum progress and whether an old snapshot holds back removal. Fixing the cause lets ordinary VACUUM make space reusable. If the table stays oversized after that, I’d compare the cost of keeping the extra pages with the lock window, disk headroom, and WAL cost of a rewrite. A successful rewrite is temporary if the same growth pattern will recur.”
+
+[PostgreSQL routine vacuuming](https://www.postgresql.org/docs/18/routine-vacuuming.html) · [pgstattuple](https://www.postgresql.org/docs/18/pgstattuple.html)
 
 ## 9. How does autovacuum work?
 **Answer:** Background process that automatically VACUUMs tables. Triggers based on threshold + scale_factor * reltuples. Configurable per-table.
